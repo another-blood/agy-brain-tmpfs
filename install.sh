@@ -278,7 +278,7 @@ for t in "${TARGETS_LIST[@]}"; do
   # Check that requested tmpfs size can fit existing non-task data + safety headroom (>= 256 MiB or 10%)
   if [[ -d "${src_for_size}" ]]; then
     limit_bytes="$(size_to_bytes "${sz}")"
-    data_bytes="$(du -sb --exclude='.system_generated/tasks' "${src_for_size}" 2>/dev/null | awk '{print $1}')"
+    data_bytes="$(du -sb --exclude='*/.system_generated/tasks' "${src_for_size}" 2>/dev/null | awk '{print $1}')"
     data_bytes="${data_bytes:-0}"
     headroom=$((256 * 1024 * 1024))
     ten_pct=$((data_bytes / 10))
@@ -306,8 +306,32 @@ fi
 MOUNT_UNITS=()
 CREATED_BACKUPS=()
 NEWLY_MIGRATED_TARGETS=()
+NEWLY_CREATED_MOUNT_UNITS=()
 FRESH_INSTALL=0
 [[ ! -f "${CONFIG_FILE}" ]] && FRESH_INSTALL=1
+
+# Snapshot existing config & systemd units before overwriting so failed updates/expansions roll back cleanly.
+ROLLBACK_ETC_BACKUP="$(mktemp -d /tmp/agy-brain-install-backup.XXXXXX)"
+cleanup_backup_tmp() {
+  rm -rf "${ROLLBACK_ETC_BACKUP}" 2>/dev/null || true
+}
+if [[ "${FRESH_INSTALL}" -eq 0 ]]; then
+  mkdir -p "${ROLLBACK_ETC_BACKUP}/default" "${ROLLBACK_ETC_BACKUP}/systemd"
+  [[ -f "${CONFIG_FILE}" ]] && cp -a "${CONFIG_FILE}" "${ROLLBACK_ETC_BACKUP}/default/"
+  for existing_unit in \
+    "/etc/systemd/system/${MAIN_SERVICE}" \
+    "/etc/systemd/system/${SYNC_SERVICE}" \
+    "/etc/systemd/system/${SYNC_TIMER}"; do
+    [[ -f "${existing_unit}" ]] && cp -a "${existing_unit}" "${ROLLBACK_ETC_BACKUP}/systemd/"
+  done
+  for et in "${EXISTING_TARGETS[@]:-}"; do
+    [[ -z "${et}" ]] && continue
+    ebase="${DESKTOP_BASE}"
+    [[ "${et}" == "cli" ]] && ebase="${CLI_BASE}"
+    emu="$(systemd-escape -p --suffix=mount "${ebase}/brain")"
+    [[ -f "/etc/systemd/system/${emu}" ]] && cp -a "/etc/systemd/system/${emu}" "${ROLLBACK_ETC_BACKUP}/systemd/"
+  done
+fi
 
 rollback_on_error() {
   local rc=$?
@@ -333,12 +357,21 @@ rollback_on_error() {
     rm -f "/etc/systemd/system/${mu}" 2>/dev/null || true
 
     if [[ "$(findmnt -n -o TARGET --target "${ram_dir}" 2>/dev/null || true)" != "${ram_dir}" ]] \
-      && [[ -d "${disk_dir}" ]] && [[ -d "${ram_dir}" ]]; then
-      if rmdir "${ram_dir}" 2>/dev/null; then
+      && [[ -d "${disk_dir}" ]]; then
+      if [[ ! -e "${ram_dir}" ]]; then
+        mv "${disk_dir}" "${ram_dir}"
+        echo "  [${t}] 已恢复原磁盘目录 ${ram_dir}" >&2
+      elif [[ -d "${ram_dir}" ]] && rmdir "${ram_dir}" 2>/dev/null; then
         mv "${disk_dir}" "${ram_dir}"
         echo "  [${t}] 已恢复原磁盘目录 ${ram_dir}" >&2
       fi
     fi
+  done
+
+  for mu in "${NEWLY_CREATED_MOUNT_UNITS[@]:-}"; do
+    [[ -z "${mu}" ]] && continue
+    systemctl disable --now "${mu}" 2>/dev/null || true
+    rm -f "/etc/systemd/system/${mu}" 2>/dev/null || true
   done
 
   if [[ "${FRESH_INSTALL}" -eq 1 ]]; then
@@ -349,7 +382,22 @@ rollback_on_error() {
       "${CONFIG_FILE}" \
       /usr/lib/systemd/system-sleep/agy-brain-tmpfs-sleep \
       /usr/local/bin/agy-brain-tmpfs-sync 2>/dev/null || true
+  else
+    # Restore previous config and systemd units on failed expansion/update
+    if [[ -f "${ROLLBACK_ETC_BACKUP}/default/$(basename "${CONFIG_FILE}")" ]]; then
+      cp -a "${ROLLBACK_ETC_BACKUP}/default/$(basename "${CONFIG_FILE}")" "${CONFIG_FILE}"
+      echo "  已恢复原配置文件 ${CONFIG_FILE}" >&2
+    fi
+    if [[ -d "${ROLLBACK_ETC_BACKUP}/systemd" ]]; then
+      for bak in "${ROLLBACK_ETC_BACKUP}/systemd/"*; do
+        [[ -f "${bak}" ]] || continue
+        cp -a "${bak}" "/etc/systemd/system/$(basename "${bak}")"
+      done
+      echo "  已恢复原 systemd 单元配置" >&2
+    fi
   fi
+
+  cleanup_backup_tmp
   systemctl daemon-reload 2>/dev/null || true
   echo "回滚完成，请根据上方报错信息排查后重试。" >&2
   exit "${rc}"
@@ -385,9 +433,14 @@ for t in "${TARGETS_LIST[@]}"; do
 
     echo "  [${t}] 迁移 ${ram_dir} -> ${disk_dir} ..."
     mv "${ram_dir}" "${disk_dir}"
+    # Register rollback immediately after mv succeeds so any subsequent failure restores brain.disk -> brain!
+    NEWLY_MIGRATED_TARGETS+=("${t}")
     chmod 0700 "${disk_dir}"
     install -d -m 0700 -o "${TARGET_USER}" -g "${TARGET_GROUP}" "${ram_dir}"
-    NEWLY_MIGRATED_TARGETS+=("${t}")
+  fi
+
+  if [[ ! -f "/etc/systemd/system/${mount_unit}" ]]; then
+    NEWLY_CREATED_MOUNT_UNITS+=("${mount_unit}")
   fi
 
   cat > "/etc/systemd/system/${mount_unit}" <<EOF
@@ -489,9 +542,31 @@ for mu in "${MOUNT_UNITS[@]}"; do
   systemctl enable --now "${mu}"
 done
 systemctl enable --now "${MAIN_SERVICE}"
+# Explicitly run load so newly added targets (e.g. desktop -> both) are loaded even if RemainAfterExit service was already active!
+/usr/local/bin/agy-brain-tmpfs-sync load
 systemctl enable --now "${SYNC_TIMER}"
 
+# Verify every configured target is mounted as tmpfs with a valid sentinel, and both service & timer are active.
+for t in "${TARGETS_LIST[@]}"; do
+  base="${DESKTOP_BASE}"
+  [[ "${t}" == "cli" ]] && base="${CLI_BASE}"
+  ram_dir="${base}/brain"
+  if ! is_tmpfs_mounted_at "${ram_dir}"; then
+    echo "错误：安装校验失败 — [${t}] ${ram_dir} 未挂载为 tmpfs！" >&2
+    false
+  fi
+  if [[ ! -f "${ram_dir}/.agy_tmpfs_loaded" ]]; then
+    echo "错误：安装校验失败 — [${t}] 缺少加载标记 ${ram_dir}/.agy_tmpfs_loaded！" >&2
+    false
+  fi
+done
+if ! systemctl is-active --quiet "${MAIN_SERVICE}" || ! systemctl is-active --quiet "${SYNC_TIMER}"; then
+  echo "错误：安装校验失败 — ${MAIN_SERVICE} 或 ${SYNC_TIMER} 未处于 active 状态！" >&2
+  false
+fi
+
 trap - ERR
+cleanup_backup_tmp
 
 echo "4/4 检查状态："
 /usr/local/bin/agy-brain-tmpfs-sync status

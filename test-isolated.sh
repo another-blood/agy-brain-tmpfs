@@ -212,4 +212,41 @@ if AGY_CONFIG_FILE="${FAKE_CFG}" AGY_TARGET_HOME="${FAKE_HOME}" AGY_TEST_FSTYPE_
 fi
 pass "Target shrinkage guard and capacity headroom pre-check verified"
 
-echo "=== ALL 12 ISOLATED TESTS PASSED ==="
+echo "=== 13. Non-empty tmpfs without sentinel MUST block load and preserve unsynced RAM data ==="
+echo "saved" > "${DESKTOP_DISK}/conv-new/unsynced.txt"
+echo "recent work" > "${DESKTOP_RAM}/conv-new/unsynced.txt"
+rm -f "${DESKTOP_RAM}/.agy_tmpfs_loaded"
+
+if TEST_TARGETS="desktop" run_sync_env "${SYNC_BIN}" load >/dev/null 2>&1; then
+  fail "load MUST fail when mounted tmpfs is non-empty without sentinel!"
+fi
+[[ "$(cat "${DESKTOP_RAM}/conv-new/unsynced.txt")" == "recent work" ]] || fail "unsynced RAM data was overwritten by stale disk copy!"
+[[ ! -f "${DESKTOP_RAM}/.agy_tmpfs_loaded" ]] || fail "sentinel must NOT be created when load is blocked"
+# Restore sentinel for next test
+date -Is > "${DESKTOP_RAM}/.agy_tmpfs_loaded"
+pass "Non-empty tmpfs without sentinel blocks load and preserves unsynced RAM data"
+
+echo "=== 14. Expanding desktop -> both loads new empty CLI target without touching desktop ==="
+rm -rf "${CLI_RAM:?}/"* "${CLI_RAM}/.agy_tmpfs_loaded"
+echo "cli-history-data" > "${CLI_DISK}/cli-old/history.md"
+TEST_TARGETS="desktop cli" run_sync_env "${SYNC_BIN}" load >/dev/null
+[[ -f "${CLI_RAM}/.agy_tmpfs_loaded" ]] || fail "expanded cli target must have sentinel after load"
+[[ "$(cat "${CLI_RAM}/cli-old/history.md")" == "cli-history-data" ]] || fail "expanded cli history must be loaded"
+[[ "$(cat "${DESKTOP_RAM}/conv-new/unsynced.txt")" == "recent work" ]] || fail "existing desktop RAM data must remain untouched"
+pass "Target expansion loads newly added CLI target cleanly without overwriting desktop"
+
+echo "=== 15. Capacity check accurately excludes */.system_generated/tasks ==="
+CAP_HOME="${TMP_ROOT}/cap-home"
+CAP_BRAIN="${CAP_HOME}/.gemini/antigravity/brain"
+mkdir -p "${CAP_BRAIN}/conv-big/.system_generated/tasks"
+# Create a 50 MiB task log (excluded) and tiny non-task data (<1 KiB)
+truncate -s 50M "${CAP_BRAIN}/conv-big/.system_generated/tasks/huge.log"
+echo "small" > "${CAP_BRAIN}/conv-big/note.md"
+# With 256 MiB headroom, 300M should PASS if the 50M task log is excluded, and FAIL if included (306M > 300M)
+# Make task log 60M so 60M + 256M = 316M > 300M if wrongly counted!
+truncate -s 60M "${CAP_BRAIN}/conv-big/.system_generated/tasks/huge.log"
+AGY_CONFIG_FILE="${TMP_ROOT}/no-config" AGY_TARGET_HOME="${CAP_HOME}" \
+  "${INSTALL_BIN}" --validate-only --target desktop --size 300M >/dev/null
+pass "Capacity check accurately excludes */.system_generated/tasks"
+
+echo "=== ALL 15 ISOLATED TESTS PASSED ==="

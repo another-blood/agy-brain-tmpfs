@@ -235,6 +235,15 @@ load_one_target() {
     log "[${CUR_TARGET}] Already loaded (${SENTINEL} exists); skipping."
     return 0
   fi
+  # CRITICAL: If tmpfs is already mounted and NON-EMPTY without a sentinel, it may hold unsynced edits!
+  # Refuse to overwrite RAM with older disk data; require manual inspection/recovery.
+  if ! is_empty_dir "${RAM_DIR}"; then
+    LAST_ERROR="load blocked at ${now}: ${RAM_DIR} is mounted and non-empty without sentinel; manual recovery required"
+    write_state || true
+    log "[${CUR_TARGET}] ERROR: ${RAM_DIR} is mounted as tmpfs and NON-EMPTY, but sentinel ${SENTINEL} is missing!" >&2
+    log "[${CUR_TARGET}] Refusing to overwrite potentially unsynced RAM data with ${DISK_DIR}. Please inspect and back up ${RAM_DIR} manually." >&2
+    return 1
+  fi
 
   log "[${CUR_TARGET}] Loading ${DISK_DIR} -> ${RAM_DIR} (strict rc=0, --modify-window=-1, excluding **/.system_generated/tasks/)..."
   local rc=0
@@ -385,6 +394,11 @@ restore_all_to_tmpfs() {
       log "[${t}] ERROR: Missing disk backing dir ${DISK_DIR}; cannot restore tmpfs." >&2
       return 1
     fi
+    if is_tmpfs_mounted && [[ ! -f "${SENTINEL}" ]] && ! is_empty_dir "${RAM_DIR}"; then
+      log "[${t}] ERROR: ${RAM_DIR} is mounted as tmpfs and NON-EMPTY without sentinel ${SENTINEL}!" >&2
+      log "[${t}] Refusing to reload and overwrite potentially unsynced RAM data. Manual recovery required." >&2
+      return 1
+    fi
     if ! is_tmpfs_mounted && ! is_paused_bind_mounted; then
       if is_any_mountpoint; then
         log "[${t}] ERROR: ${RAM_DIR} has an unexpected mount; refusing to touch it." >&2
@@ -433,6 +447,14 @@ restore_all_to_tmpfs() {
   done
 
   systemctl start "${SYNC_TIMER}" || return 1
+  if ! systemctl is-active --quiet "${MAIN_SERVICE}"; then
+    log "ERROR: ${MAIN_SERVICE} is not active after restore." >&2
+    return 1
+  fi
+  if ! systemctl is-active --quiet "${SYNC_TIMER}"; then
+    log "ERROR: ${SYNC_TIMER} is not active after restore." >&2
+    return 1
+  fi
   return 0
 }
 
@@ -556,8 +578,20 @@ cmd_resume() {
     fi
   done
   if [[ "${all_active}" -eq 1 ]]; then
-    log "All targets (${TARGETS}) are already active on tmpfs."
-    systemctl start "${SYNC_TIMER}" || true
+    log "All targets (${TARGETS}) are already active on tmpfs; verifying main service and timer..."
+    systemctl start "${MAIN_SERVICE}" || {
+      log "ERROR: Failed to ensure ${MAIN_SERVICE} is active." >&2
+      exit 1
+    }
+    systemctl start "${SYNC_TIMER}" || {
+      log "ERROR: Failed to start ${SYNC_TIMER}; automatic periodic sync is NOT active!" >&2
+      exit 1
+    }
+    if ! systemctl is-active --quiet "${MAIN_SERVICE}" || ! systemctl is-active --quiet "${SYNC_TIMER}"; then
+      log "ERROR: Verification failed: ${MAIN_SERVICE} or ${SYNC_TIMER} is not active." >&2
+      exit 1
+    fi
+    log "Verified: tmpfs, ${MAIN_SERVICE}, and ${SYNC_TIMER} are all active."
     return 0
   fi
 
@@ -619,7 +653,11 @@ cmd_status() {
     echo
     echo "--- target: ${t} (${RAM_DIR}) ---"
     if is_tmpfs_mounted; then
-      echo "Mode:      ACTIVE (tmpfs in RAM)"
+      if [[ ! -f "${SENTINEL}" ]] && ! is_empty_dir "${RAM_DIR}"; then
+        echo "Mode:      NEEDS MANUAL RECOVERY (tmpfs is non-empty without sentinel; load/sync blocked)"
+      else
+        echo "Mode:      ACTIVE (tmpfs in RAM)"
+      fi
       df -h "${RAM_DIR}"
     elif is_paused_bind_mounted; then
       echo "Mode:      PAUSED (temporarily bind-mounted to ${DISK_DIR} on SSD)"
