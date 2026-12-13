@@ -14,19 +14,20 @@ A Linux + `systemd` temporary mitigation tool that mounts Google Antigravity's `
 ## Features
 
 * **Supports both Desktop & CLI**: Automatically detects `~/.gemini/antigravity/brain` (Desktop) and `~/.gemini/antigravity-cli/brain` (CLI), or pick one via `--target desktop|cli|both`.
-* **Safe RAM defaults + online resize**: Defaults to `8G` for Desktop and `4G` for CLI (`tmpfs` allocates RAM **on demand**, only consuming what is actually stored). Supports live zero-downtime resizing (`sudo agy-brain-tmpfs-sync resize 16G`).
+* **Safe RAM defaults + online resize**: Defaults to `8G` for Desktop and `4G` for CLI (`tmpfs` allocates RAM **on demand**, only consuming what is actually stored). Zero sizes (`0`, `0G`, etc.) are rejected so `tmpfs` never runs unbounded. Supports live zero-downtime resizing (`sudo agy-brain-tmpfs-sync resize 16G`).
 * **Strict persistence & safety guards**:
-  * **Strict load (`rc=0`)**: Initial restore from `brain.disk` to RAM must succeed with `rsync` exit code `0`. Any error blocks sentinel creation and prevents reverse sync from touching `brain.disk`.
+  * **Strict load (`rc=0`)**: Initial restore from `brain.disk` to RAM must succeed with `rsync` exit code `0` and a verified sentinel write. Any lock, rsync, or sentinel failure aborts and blocks reverse sync from touching `brain.disk`.
   * **Nanosecond change detection**: Uses `rsync --modify-window=-1` so same-second equal-size edits are never skipped.
-  * **Safe default (`SYNC_DELETE=0`)**: Automatic deletion propagation to `brain.disk` is disabled by default until you verify your recovery flow (configurable in `/etc/default/agy-brain-tmpfs`).
-  * **Strict uninstall guard**: `uninstall.sh` verifies mount, sentinel, and `sync-strict` (`rc=0`) before unmounting. Any failure aborts uninstall and preserves `tmpfs`.
+  * **Safe default (`SYNC_DELETE=0`)**: Automatic deletion propagation to `brain.disk` is disabled by default until you verify your recovery flow (note: while `SYNC_DELETE=0`, files deleted in RAM remain in `brain.disk` and will reappear after a reload/reboot).
+  * **Strict shutdown & uninstall guards**: Shutdown (`ExecStop`) and `uninstall.sh` use `sync-strict` (`rc=0`). `uninstall.sh` aborts and preserves `tmpfs` on any pre-check or sync failure.
+  * **Target-shrinkage & capacity pre-checks**: `install.sh` validates that requested `tmpfs` capacity fits existing non-task data (with headroom), refuses to silently drop an already-active target on reinstall, and rolls back automatically if a fresh install fails mid-way.
   * **Automatic `btrfs` CoW backup**: On `btrfs`, first-time install creates an instant zero-extra-space independent backup (`brain.pre-tmpfs-backup`).
   * **Auto-adapts to kernel & user**: Dynamically generates systemd units for your user/UID/GID and automatically enables `noswap` on Linux kernels ≥ 6.4.
 * **Automatic sync triggers** (all exclude `**/.system_generated/tasks/`):
   * Every **5 minutes** (`AccuracySec=15s`)
   * Before **suspend / hibernate** (`/usr/lib/systemd/system-sleep/agy-brain-tmpfs-sleep`)
-  * Before **shutdown / reboot** (`agy-brain-tmpfs.service` `ExecStop`)
-* **Temporary switch back to SSD (`pause` / `resume`)**: Safely bind-mounts `brain.disk` onto `brain` for the current boot without uninstalling.
+  * Before **shutdown / reboot** (`agy-brain-tmpfs.service` `ExecStop` via `sync-strict`)
+* **Temporary switch back to SSD (`pause` / `resume`)**: Safely bind-mounts `brain.disk` onto `brain` for the current boot without uninstalling, with automatic rollback to `tmpfs` if `pause` fails mid-way and intermediate/mixed-state recovery in `resume`.
 
 ---
 
@@ -83,7 +84,7 @@ journalctl -u agy-brain-tmpfs.service -u agy-brain-tmpfs-sync.service -n 50
 
 ### Enabling deletion propagation (optional)
 
-After you have verified reboot, sleep, and `pause`/`resume` on your machine, if you want deletions in RAM to propagate to `brain.disk`, edit `/etc/default/agy-brain-tmpfs` and set:
+While `SYNC_DELETE=0` (the default), files you delete in RAM are **not** removed from `brain.disk` and will reappear on the next reload or reboot. Once you have verified reboot, sleep, and `pause`/`resume` on your machine, edit `/etc/default/agy-brain-tmpfs` to enable deletion propagation:
 
 ```bash
 SYNC_DELETE=1

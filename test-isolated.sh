@@ -3,9 +3,15 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SYNC_BIN="${SCRIPT_DIR}/agy-brain-tmpfs-sync"
+INSTALL_BIN="${SCRIPT_DIR}/install.sh"
 
 TMP_ROOT="$(mktemp -d /tmp/agy-brain-tmpfs-test.XXXXXX)"
-trap 'rm -rf "${TMP_ROOT}"' EXIT
+cleanup() {
+  # Restore permissions on any read-only test dir before removal
+  chmod -R u+w "${TMP_ROOT}" 2>/dev/null || true
+  rm -rf "${TMP_ROOT}"
+}
+trap cleanup EXIT
 
 FAKE_HOME="${TMP_ROOT}/home"
 DESKTOP_BASE="${FAKE_HOME}/.gemini/antigravity"
@@ -23,7 +29,8 @@ run_sync_env() {
   AGY_TARGET_HOME="${FAKE_HOME}" \
   AGY_TARGETS="${TEST_TARGETS:-desktop cli}" \
   AGY_CONFIG_FILE="${TMP_ROOT}/no-config" \
-  AGY_TEST_FSTYPE_OVERRIDE="tmpfs" \
+  AGY_TEST_FSTYPE_OVERRIDE="${TEST_FSTYPE:-tmpfs}" \
+  AGY_LOCK_TIMEOUT="${TEST_LOCK_TIMEOUT:-5}" \
   "$@"
 }
 
@@ -37,9 +44,7 @@ done
 pass "All bash scripts pass bash -n"
 
 echo "=== 2. Non-tmpfs mount rejection ==="
-if AGY_TARGET_USER="$(id -un)" AGY_TARGET_HOME="${FAKE_HOME}" AGY_TARGETS="desktop cli" \
-   AGY_CONFIG_FILE="${TMP_ROOT}/no-config" AGY_TEST_FSTYPE_OVERRIDE="btrfs" \
-   "${SYNC_BIN}" load >/dev/null 2>&1; then
+if TEST_FSTYPE="btrfs" run_sync_env "${SYNC_BIN}" load >/dev/null 2>&1; then
   fail "load should fail when mount is not tmpfs"
 fi
 pass "load rejects non-tmpfs mount"
@@ -68,7 +73,23 @@ fi
 [[ -f "${CLI_DISK}/cli-old/keep.md" ]] || fail "cli disk file must remain untouched"
 pass "Failed load (rc=24) blocks sentinel & protects both desktop and cli brain.disk"
 
-echo "=== 4. Normal multi-target load + old & new session task log exclusion ==="
+echo "=== 4. Sentinel write failure must fail load (even under || subshell) ==="
+RO_HOME="${TMP_ROOT}/ro-home"
+RO_BASE="${RO_HOME}/.gemini/antigravity"
+mkdir -p "${RO_BASE}/brain" "${RO_BASE}/brain.disk"
+# Make both brain.disk and brain read-only so rsync -a preserves 0500 and sentinel write fails
+chmod 0500 "${RO_BASE}/brain" "${RO_BASE}/brain.disk"
+if AGY_TARGET_USER="$(id -un)" AGY_TARGET_HOME="${RO_HOME}" AGY_TARGETS="desktop" \
+   AGY_CONFIG_FILE="${TMP_ROOT}/no-config" AGY_TEST_FSTYPE_OVERRIDE="tmpfs" \
+   "${SYNC_BIN}" load >/dev/null 2>&1; then
+  chmod 0700 "${RO_BASE}/brain" "${RO_BASE}/brain.disk"
+  fail "load MUST fail when sentinel cannot be written"
+fi
+chmod 0700 "${RO_BASE}/brain" "${RO_BASE}/brain.disk"
+[[ ! -f "${RO_BASE}/brain/.agy_tmpfs_loaded" ]] || fail "sentinel must not exist"
+pass "Sentinel creation failure returns non-zero and aborts load"
+
+echo "=== 5. Normal multi-target load + old & new session task log exclusion ==="
 mkdir -p "${DESKTOP_DISK}/conv-old/.system_generated/tasks" "${CLI_DISK}/cli-old/.system_generated/tasks"
 echo "old-desktop-task" > "${DESKTOP_DISK}/conv-old/.system_generated/tasks/task-1.log"
 echo "old-cli-task" > "${CLI_DISK}/cli-old/.system_generated/tasks/task-2.log"
@@ -93,7 +114,27 @@ run_sync_env "${SYNC_BIN}" sync >/dev/null
 [[ -f "${CLI_DISK}/cli-old/.system_generated/tasks/task-2.log" ]] || fail "existing cli disk task log must stay intact"
 pass "Desktop + CLI task logs excluded while artifacts sync cleanly"
 
-echo "=== 5. Same-second equal-size overwrite detection (--modify-window=-1) ==="
+echo "=== 6. Lock timeout MUST abort sync-strict without writing to disk ==="
+echo "must-not-sync-while-locked" > "${DESKTOP_RAM}/conv-new/locked-write.md"
+# Hold an exclusive flock on desktop's lockfile in a background subshell
+(
+  exec 8>"${DESKTOP_BASE}/.brain-sync.lock"
+  flock -x 8
+  sleep 3
+) &
+LOCK_HOLDER_PID=$!
+sleep 0.2
+
+if TEST_TARGETS="desktop" TEST_LOCK_TIMEOUT=1 run_sync_env "${SYNC_BIN}" sync-strict >/dev/null 2>&1; then
+  wait "${LOCK_HOLDER_PID}" || true
+  fail "sync-strict MUST fail when flock times out"
+fi
+wait "${LOCK_HOLDER_PID}" || true
+[[ ! -e "${DESKTOP_DISK}/conv-new/locked-write.md" ]] || fail "disk MUST NOT be written when lock acquisition failed!"
+rm -f "${DESKTOP_RAM}/conv-new/locked-write.md"
+pass "flock timeout aborts sync-strict cleanly without writing to disk"
+
+echo "=== 7. Same-second equal-size overwrite detection (--modify-window=-1) ==="
 printf 'AAAA' > "${DESKTOP_RAM}/conv-new/same.txt"
 run_sync_env "${SYNC_BIN}" sync >/dev/null
 [[ "$(cat "${DESKTOP_DISK}/conv-new/same.txt")" == "AAAA" ]] || fail "initial sync failed"
@@ -102,7 +143,7 @@ run_sync_env "${SYNC_BIN}" sync >/dev/null
 [[ "$(cat "${DESKTOP_DISK}/conv-new/same.txt")" == "BBBB" ]] || fail "same-second equal-size overwrite was skipped!"
 pass "Same-second equal-size overwrite synced accurately"
 
-echo "=== 6. Default SYNC_DELETE=0 vs opt-in SYNC_DELETE=1 ==="
+echo "=== 8. Default SYNC_DELETE=0 vs opt-in SYNC_DELETE=1 ==="
 rm -f "${DESKTOP_RAM}/conv-new/plan.md"
 run_sync_env "${SYNC_BIN}" sync >/dev/null
 [[ -f "${DESKTOP_DISK}/conv-new/plan.md" ]] || fail "SYNC_DELETE=0 must NOT delete disk files"
@@ -111,7 +152,7 @@ AGY_SYNC_DELETE=1 run_sync_env "${SYNC_BIN}" sync >/dev/null
 [[ -f "${DESKTOP_DISK}/conv-old/.system_generated/tasks/task-1.log" ]] || fail "SYNC_DELETE=1 must keep excluded disk task logs"
 pass "SYNC_DELETE=0 default safe; SYNC_DELETE=1 propagates deletes safely"
 
-echo "=== 7. Strict sync rejects rc=24 (protects uninstall/pause); live sync tolerates rc=24 ==="
+echo "=== 9. Strict sync rejects rc=24; live sync tolerates rc=24 ==="
 if PATH="${FAKE_BIN}:${PATH}" run_sync_env "${SYNC_BIN}" sync-strict >/dev/null 2>&1; then
   fail "sync-strict MUST fail on rsync rc=24"
 fi
@@ -122,4 +163,53 @@ grep -q 'LAST_SYNC_RC=24' "${DESKTOP_BASE}/.brain-sync.state" || fail "desktop s
 grep -q 'LAST_SYNC_RC=24' "${CLI_BASE}/.brain-sync.state" || fail "cli state should record LAST_SYNC_RC=24"
 pass "sync-strict rejects rc=24; live sync tolerates rc=24 and records state"
 
-echo "=== ALL ISOLATED TESTS PASSED ==="
+echo "=== 10. Dual-target partial failure (desktop mounted, cli not mounted) ==="
+echo "desktop-partial-ok" > "${DESKTOP_RAM}/conv-new/partial.md"
+if TEST_FSTYPE="desktop:tmpfs,cli:btrfs" run_sync_env "${SYNC_BIN}" sync-strict >/dev/null 2>&1; then
+  fail "sync-strict MUST return non-zero when one target fails"
+fi
+[[ -f "${DESKTOP_DISK}/conv-new/partial.md" ]] || fail "healthy target should still have synced"
+grep -q 'CONSECUTIVE_FAILURES=1' "${CLI_BASE}/.brain-sync.state" || fail "failed cli target should increment failure counter"
+pass "Dual-target partial failure returns non-zero and records failure counter"
+
+echo "=== 11. Zero capacity rejection (resize & install.sh) ==="
+for bad in 0 0G 0M 0K 00G; do
+  if "${SYNC_BIN}" resize "${bad}" >/dev/null 2>&1; then
+    fail "resize must reject zero size '${bad}'"
+  fi
+  if "${INSTALL_BIN}" --validate-only --size "${bad}" >/dev/null 2>&1; then
+    fail "install.sh must reject zero --size '${bad}'"
+  fi
+  if "${INSTALL_BIN}" --validate-only --cli-size "${bad}" >/dev/null 2>&1; then
+    fail "install.sh must reject zero --cli-size '${bad}'"
+  fi
+done
+pass "Zero capacities (0, 0G, 0M, 0K, 00G) rejected by resize and install.sh"
+
+echo "=== 12. Reinstall target shrinkage guard & capacity pre-check ==="
+FAKE_CFG="${TMP_ROOT}/agy-brain-tmpfs.conf"
+cat > "${FAKE_CFG}" <<EOF
+TARGET_USER=$(id -un)
+TARGET_HOME=${FAKE_HOME}
+TARGETS="desktop cli"
+SYNC_DELETE=0
+EOF
+
+# Attempting to shrink from "desktop cli" to "desktop" must fail!
+if AGY_CONFIG_FILE="${FAKE_CFG}" AGY_TARGET_HOME="${FAKE_HOME}" AGY_TEST_FSTYPE_OVERRIDE="tmpfs" \
+   "${INSTALL_BIN}" --validate-only --target desktop >/dev/null 2>&1; then
+  fail "install.sh MUST refuse shrinking active targets from 'desktop cli' to 'desktop'"
+fi
+
+# Keeping "both" with sufficient size must pass validation!
+AGY_CONFIG_FILE="${FAKE_CFG}" AGY_TARGET_HOME="${FAKE_HOME}" AGY_TEST_FSTYPE_OVERRIDE="tmpfs" \
+  "${INSTALL_BIN}" --validate-only --target both --size 1G --cli-size 1G >/dev/null
+
+# Setting capacity smaller than required headroom (256 MiB) must fail!
+if AGY_CONFIG_FILE="${FAKE_CFG}" AGY_TARGET_HOME="${FAKE_HOME}" AGY_TEST_FSTYPE_OVERRIDE="tmpfs" \
+   "${INSTALL_BIN}" --validate-only --target both --size 10M --cli-size 1G >/dev/null 2>&1; then
+  fail "install.sh MUST reject insufficient tmpfs size"
+fi
+pass "Target shrinkage guard and capacity headroom pre-check verified"
+
+echo "=== ALL 12 ISOLATED TESTS PASSED ==="

@@ -2,7 +2,7 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-CONFIG_FILE="/etc/default/agy-brain-tmpfs"
+CONFIG_FILE="${AGY_CONFIG_FILE:-/etc/default/agy-brain-tmpfs}"
 MAIN_SERVICE="agy-brain-tmpfs.service"
 SYNC_SERVICE="agy-brain-tmpfs-sync.service"
 SYNC_TIMER="agy-brain-tmpfs-sync.timer"
@@ -13,6 +13,7 @@ DESKTOP_SIZE="8G"
 CLI_SIZE="4G"
 SYNC_INTERVAL="5min"
 SYNC_DELETE="0"
+DRY_RUN_VALIDATE_ONLY=0
 
 usage() {
   cat <<'EOF'
@@ -21,10 +22,11 @@ Usage: sudo ./install.sh [OPTIONS]
 Options:
   --user <USER>         Target Linux user (default: $SUDO_USER)
   --target <MODE>       desktop | cli | both | auto (default: auto)
-  --size <SIZE>         Desktop tmpfs capacity limit (default: 8G)
-  --cli-size <SIZE>     CLI tmpfs capacity limit (default: 4G)
+  --size <SIZE>         Desktop tmpfs capacity limit (default: 8G; must be > 0)
+  --cli-size <SIZE>     CLI tmpfs capacity limit (default: 4G; must be > 0)
   --interval <DURATION> Periodic sync interval (default: 5min)
   --enable-delete       Enable SYNC_DELETE=1 (default: 0 for safety)
+  --validate-only       Validate arguments, targets, and capacity without modifying the system
   -h, --help            Show this help
 EOF
 }
@@ -37,18 +39,57 @@ while [[ $# -gt 0 ]]; do
     --cli-size) CLI_SIZE="$2"; shift 2 ;;
     --interval) SYNC_INTERVAL="$2"; shift 2 ;;
     --enable-delete) SYNC_DELETE="1"; shift ;;
+    --validate-only) DRY_RUN_VALIDATE_ONLY=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "Unknown option: $1" >&2; usage; exit 2 ;;
   esac
 done
 
-if [[ "$(id -u)" -ne 0 ]]; then
+validate_positive_size() {
+  # Reject 0, 0G, 0M, 00G, etc. because tmpfs size=0 removes the capacity limit!
+  [[ "$1" =~ ^[1-9][0-9]*[GMK]?$ ]]
+}
+
+size_to_bytes() {
+  local sz="$1"
+  local num suffix
+  if [[ "${sz}" =~ ^([1-9][0-9]*)([GMK]?)$ ]]; then
+    num="${BASH_REMATCH[1]}"
+    suffix="${BASH_REMATCH[2]}"
+  else
+    return 1
+  fi
+  case "${suffix}" in
+    G) echo $((num * 1024 * 1024 * 1024)) ;;
+    M) echo $((num * 1024 * 1024)) ;;
+    K) echo $((num * 1024)) ;;
+    "") echo "${num}" ;;
+  esac
+}
+
+for sz in "${DESKTOP_SIZE}" "${CLI_SIZE}"; do
+  if ! validate_positive_size "${sz}"; then
+    echo "错误：容量参数无效 '${sz}'（必须为正数，禁止 0/0G，示例：8G、16G、4096M）。" >&2
+    exit 2
+  fi
+done
+
+if [[ "${DRY_RUN_VALIDATE_ONLY}" -eq 0 && "$(id -u)" -ne 0 ]]; then
   echo "请使用 sudo 运行：sudo $0" >&2
   exit 1
 fi
 
-if [[ -z "${TARGET_USER}" || "${TARGET_USER}" == "root" ]]; then
-  echo "错误：无法自动确定普通用户名，请使用 --user <username> 指定。" >&2
+if [[ -z "${TARGET_USER}" ]]; then
+  if [[ "${DRY_RUN_VALIDATE_ONLY}" -eq 1 ]]; then
+    TARGET_USER="$(id -un)"
+  else
+    echo "错误：无法自动确定普通用户名，请使用 --user <username> 指定。" >&2
+    exit 1
+  fi
+fi
+
+if [[ "${DRY_RUN_VALIDATE_ONLY}" -eq 0 && "${TARGET_USER}" == "root" ]]; then
+  echo "错误：请使用 --user <username> 指定普通桌面用户，不要直接针对 root 安装。" >&2
   exit 1
 fi
 
@@ -56,13 +97,6 @@ if ! id "${TARGET_USER}" >/dev/null 2>&1; then
   echo "错误：用户 '${TARGET_USER}' 不存在。" >&2
   exit 1
 fi
-
-for sz in "${DESKTOP_SIZE}" "${CLI_SIZE}"; do
-  if [[ ! "${sz}" =~ ^[0-9]+[GMK]?$ ]]; then
-    echo "错误：容量格式无效 '${sz}'（示例：8G、16G、4096M）。" >&2
-    exit 2
-  fi
-done
 
 for cmd in rsync findmnt flock systemctl runuser systemd-escape; do
   if ! command -v "${cmd}" >/dev/null 2>&1; then
@@ -74,7 +108,7 @@ done
 TARGET_UID="$(id -u "${TARGET_USER}")"
 TARGET_GID="$(id -g "${TARGET_USER}")"
 TARGET_GROUP="$(id -gn "${TARGET_USER}")"
-TARGET_HOME="$(getent passwd "${TARGET_USER}" | cut -d: -f6)"
+TARGET_HOME="${AGY_TARGET_HOME:-$(getent passwd "${TARGET_USER}" | cut -d: -f6)}"
 
 if [[ -z "${TARGET_HOME}" || ! -d "${TARGET_HOME}" ]]; then
   echo "错误：未找到用户 '${TARGET_USER}' 的家目录。" >&2
@@ -82,6 +116,9 @@ if [[ -z "${TARGET_HOME}" || ! -d "${TARGET_HOME}" ]]; then
 fi
 
 check_not_running() {
+  if [[ "${DRY_RUN_VALIDATE_ONLY}" -eq 1 ]]; then
+    return 0
+  fi
   if pgrep -f '/antigravity/antigravity([[:space:]]|$)' >/dev/null 2>&1 \
     || pgrep -f 'language_server.*--override_ide_name[[:space:]]+antigravity' >/dev/null 2>&1 \
     || pgrep -f '/resources/bin/language_server' >/dev/null 2>&1 \
@@ -104,6 +141,10 @@ kernel_supports_noswap() {
 
 is_tmpfs_mounted_at() {
   local dir="$1"
+  if [[ -n "${AGY_TEST_FSTYPE_OVERRIDE:-}" ]]; then
+    [[ "${AGY_TEST_FSTYPE_OVERRIDE}" == "tmpfs" ]]
+    return
+  fi
   [[ "$(findmnt -n -o FSTYPE --target "${dir}" 2>/dev/null || true)" == "tmpfs" ]] \
     && [[ "$(findmnt -n -o TARGET --target "${dir}" 2>/dev/null || true)" == "${dir}" ]]
 }
@@ -112,6 +153,16 @@ is_paused_bind_mounted_at() {
   local ram_dir="$1" disk_dir="$2"
   [[ -d "${ram_dir}" && -d "${disk_dir}" ]] && ! is_tmpfs_mounted_at "${ram_dir}" \
     && [[ "$(stat -c '%d:%i' "${ram_dir}" 2>/dev/null || true)" == "$(stat -c '%d:%i' "${disk_dir}" 2>/dev/null || true)" ]]
+}
+
+in_list() {
+  local needle="$1"
+  shift
+  local item
+  for item in "$@"; do
+    [[ "${item}" == "${needle}" ]] && return 0
+  done
+  return 1
 }
 
 check_not_running
@@ -150,24 +201,54 @@ case "${TARGET_MODE}" in
     ;;
 esac
 
+# CRITICAL: Guard against shrinking active/managed targets on reinstall!
+# Removing an active target from TARGETS would leave its tmpfs mounted without sync, risking data loss on reboot.
+EXISTING_TARGETS=()
+if [[ -r "${CONFIG_FILE}" ]]; then
+  existing_targets_str="$(grep -E '^TARGETS=' "${CONFIG_FILE}" | tail -n1 | sed -E 's/^TARGETS=//; s/^"//; s/"$//' || true)"
+  for et in ${existing_targets_str}; do
+    EXISTING_TARGETS+=("${et}")
+  done
+fi
+for candidate in desktop cli; do
+  cbase="${DESKTOP_BASE}"
+  [[ "${candidate}" == "cli" ]] && cbase="${CLI_BASE}"
+  if is_tmpfs_mounted_at "${cbase}/brain" || [[ -d "${cbase}/brain.disk" ]]; then
+    if ! in_list "${candidate}" "${EXISTING_TARGETS[@]:-}"; then
+      EXISTING_TARGETS+=("${candidate}")
+    fi
+  fi
+done
+
+DROPPED_TARGETS=()
+for et in "${EXISTING_TARGETS[@]:-}"; do
+  [[ -z "${et}" ]] && continue
+  if ! in_list "${et}" "${TARGETS_LIST[@]}"; then
+    DROPPED_TARGETS+=("${et}")
+  fi
+done
+
+if [[ "${#DROPPED_TARGETS[@]}" -gt 0 ]]; then
+  echo "错误：检测到已启用/已迁移的目标被缩减移除：${DROPPED_TARGETS[*]}" >&2
+  echo "直接缩减 --target 会导致被移除目标的 tmpfs 失去同步保护，重启时可能丢失数据！" >&2
+  echo "请二选一：" >&2
+  echo "  1) 保持完整目标重新安装（例如 --target both 或 --target auto）；" >&2
+  echo "  2) 先执行 sudo ./uninstall.sh 安全回滚全部目标后，再按新目标重新安装。" >&2
+  exit 1
+fi
+
 TARGETS_STR="${TARGETS_LIST[*]}"
 echo "目标用户: ${TARGET_USER} (uid=${TARGET_UID}, gid=${TARGET_GID}, home=${TARGET_HOME})"
 echo "托管目标: ${TARGETS_STR} (desktop=${DESKTOP_SIZE}, cli=${CLI_SIZE}, interval=${SYNC_INTERVAL}, delete=${SYNC_DELETE})"
 
-NOSWAP_OPT=""
-if kernel_supports_noswap; then
-  NOSWAP_OPT=",noswap"
-else
-  echo "提示：当前内核 $(uname -r) < 6.4，自动省略 tmpfs 的 noswap 挂载选项。"
-fi
-
-MOUNT_UNITS=()
-CREATED_BACKUPS=()
-
-# Pre-flight validation across all selected targets before mutating anything
+# Pre-flight validation & capacity check across all selected targets before mutating anything
 for t in "${TARGETS_LIST[@]}"; do
   base="${DESKTOP_BASE}"
-  [[ "${t}" == "cli" ]] && base="${CLI_BASE}"
+  sz="${DESKTOP_SIZE}"
+  if [[ "${t}" == "cli" ]]; then
+    base="${CLI_BASE}"
+    sz="${CLI_SIZE}"
+  fi
   ram_dir="${base}/brain"
   disk_dir="${base}/brain.disk"
 
@@ -175,7 +256,11 @@ for t in "${TARGETS_LIST[@]}"; do
     echo "错误：[${t}] 当前处于暂停（临时切回 SSD）状态，请先执行 sudo agy-brain-tmpfs-sync resume。" >&2
     exit 1
   fi
-  if ! is_tmpfs_mounted_at "${ram_dir}"; then
+
+  src_for_size="${ram_dir}"
+  if is_tmpfs_mounted_at "${ram_dir}"; then
+    src_for_size="${disk_dir}"
+  else
     if [[ -e "${disk_dir}" ]]; then
       echo "错误：[${t}] 磁盘副本 ${disk_dir} 已存在但 ${ram_dir} 未挂载为 tmpfs，已中止以防覆盖数据。" >&2
       exit 1
@@ -189,7 +274,87 @@ for t in "${TARGETS_LIST[@]}"; do
       exit 1
     fi
   fi
+
+  # Check that requested tmpfs size can fit existing non-task data + safety headroom (>= 256 MiB or 10%)
+  if [[ -d "${src_for_size}" ]]; then
+    limit_bytes="$(size_to_bytes "${sz}")"
+    data_bytes="$(du -sb --exclude='.system_generated/tasks' "${src_for_size}" 2>/dev/null | awk '{print $1}')"
+    data_bytes="${data_bytes:-0}"
+    headroom=$((256 * 1024 * 1024))
+    ten_pct=$((data_bytes / 10))
+    (( ten_pct > headroom )) && headroom="${ten_pct}"
+    required_bytes=$((data_bytes + headroom))
+    if (( limit_bytes < required_bytes )); then
+      echo "错误：[${t}] 设定容量 ${sz} 不足！现有非任务数据约 $((data_bytes / 1024 / 1024)) MiB，至少建议预留 $((required_bytes / 1024 / 1024)) MiB。" >&2
+      exit 1
+    fi
+  fi
 done
+
+if [[ "${DRY_RUN_VALIDATE_ONLY}" -eq 1 ]]; then
+  echo "校验通过（--validate-only 未修改系统）。"
+  exit 0
+fi
+
+NOSWAP_OPT=""
+if kernel_supports_noswap; then
+  NOSWAP_OPT=",noswap"
+else
+  echo "提示：当前内核 $(uname -r) < 6.4，自动省略 tmpfs 的 noswap 挂载选项。"
+fi
+
+MOUNT_UNITS=()
+CREATED_BACKUPS=()
+NEWLY_MIGRATED_TARGETS=()
+FRESH_INSTALL=0
+[[ ! -f "${CONFIG_FILE}" ]] && FRESH_INSTALL=1
+
+rollback_on_error() {
+  local rc=$?
+  trap - ERR
+  echo >&2
+  echo "错误：安装中途失败（exit=${rc}），正在自动回滚本次变更..." >&2
+
+  if [[ "${FRESH_INSTALL}" -eq 1 ]]; then
+    systemctl disable --now "${SYNC_TIMER}" 2>/dev/null || true
+    systemctl disable --now "${MAIN_SERVICE}" 2>/dev/null || true
+  fi
+
+  local t base ram_dir disk_dir mu
+  for t in "${NEWLY_MIGRATED_TARGETS[@]:-}"; do
+    [[ -z "${t}" ]] && continue
+    base="${DESKTOP_BASE}"
+    [[ "${t}" == "cli" ]] && base="${CLI_BASE}"
+    ram_dir="${base}/brain"
+    disk_dir="${base}/brain.disk"
+    mu="$(systemd-escape -p --suffix=mount "${ram_dir}")"
+
+    systemctl disable --now "${mu}" 2>/dev/null || true
+    rm -f "/etc/systemd/system/${mu}" 2>/dev/null || true
+
+    if [[ "$(findmnt -n -o TARGET --target "${ram_dir}" 2>/dev/null || true)" != "${ram_dir}" ]] \
+      && [[ -d "${disk_dir}" ]] && [[ -d "${ram_dir}" ]]; then
+      if rmdir "${ram_dir}" 2>/dev/null; then
+        mv "${disk_dir}" "${ram_dir}"
+        echo "  [${t}] 已恢复原磁盘目录 ${ram_dir}" >&2
+      fi
+    fi
+  done
+
+  if [[ "${FRESH_INSTALL}" -eq 1 ]]; then
+    rm -f \
+      "/etc/systemd/system/${MAIN_SERVICE}" \
+      "/etc/systemd/system/${SYNC_SERVICE}" \
+      "/etc/systemd/system/${SYNC_TIMER}" \
+      "${CONFIG_FILE}" \
+      /usr/lib/systemd/system-sleep/agy-brain-tmpfs-sleep \
+      /usr/local/bin/agy-brain-tmpfs-sync 2>/dev/null || true
+  fi
+  systemctl daemon-reload 2>/dev/null || true
+  echo "回滚完成，请根据上方报错信息排查后重试。" >&2
+  exit "${rc}"
+}
+trap rollback_on_error ERR
 
 echo "1/4 准备磁盘副本与挂载点..."
 for t in "${TARGETS_LIST[@]}"; do
@@ -222,6 +387,7 @@ for t in "${TARGETS_LIST[@]}"; do
     mv "${ram_dir}" "${disk_dir}"
     chmod 0700 "${disk_dir}"
     install -d -m 0700 -o "${TARGET_USER}" -g "${TARGET_GROUP}" "${ram_dir}"
+    NEWLY_MIGRATED_TARGETS+=("${t}")
   fi
 
   cat > "/etc/systemd/system/${mount_unit}" <<EOF
@@ -260,7 +426,7 @@ TARGET_HOME=${TARGET_HOME}
 TARGETS="${TARGETS_STR}"
 
 # Safe default before recovery flow is verified:
-#   0 = do NOT propagate deletions to brain.disk
+#   0 = do NOT propagate deletions to brain.disk (deleted files reappear after reload)
 #   1 = propagate deletions from RAM to brain.disk via rsync --delete
 SYNC_DELETE=${SYNC_DELETE}
 EOF
@@ -278,7 +444,7 @@ Before=display-manager.service
 Type=oneshot
 RemainAfterExit=yes
 ExecStart=/usr/local/bin/agy-brain-tmpfs-sync load
-ExecStop=/usr/local/bin/agy-brain-tmpfs-sync sync
+ExecStop=/usr/local/bin/agy-brain-tmpfs-sync sync-strict
 TimeoutStartSec=300
 TimeoutStopSec=300
 
@@ -324,6 +490,8 @@ for mu in "${MOUNT_UNITS[@]}"; do
 done
 systemctl enable --now "${MAIN_SERVICE}"
 systemctl enable --now "${SYNC_TIMER}"
+
+trap - ERR
 
 echo "4/4 检查状态："
 /usr/local/bin/agy-brain-tmpfs-sync status
