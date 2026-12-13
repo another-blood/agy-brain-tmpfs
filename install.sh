@@ -336,6 +336,7 @@ fi
 rollback_on_error() {
   local rc=$?
   trap - ERR
+  local rollback_failed=0
   echo >&2
   echo "错误：安装中途失败（exit=${rc}），正在自动回滚本次变更..." >&2
 
@@ -354,52 +355,85 @@ rollback_on_error() {
     mu="$(systemd-escape -p --suffix=mount "${ram_dir}")"
 
     systemctl disable --now "${mu}" 2>/dev/null || true
+
+    if [[ "$(findmnt -n -o TARGET --target "${ram_dir}" 2>/dev/null || true)" == "${ram_dir}" ]]; then
+      echo "  [${t}] 错误：${ram_dir} 卸载失败，仍处于挂载状态！将保留挂载单元与恢复工具。" >&2
+      rollback_failed=1
+      continue
+    fi
+
     rm -f "/etc/systemd/system/${mu}" 2>/dev/null || true
 
-    if [[ "$(findmnt -n -o TARGET --target "${ram_dir}" 2>/dev/null || true)" != "${ram_dir}" ]] \
-      && [[ -d "${disk_dir}" ]]; then
+    if [[ -d "${disk_dir}" ]]; then
       if [[ ! -e "${ram_dir}" ]]; then
-        mv "${disk_dir}" "${ram_dir}"
-        echo "  [${t}] 已恢复原磁盘目录 ${ram_dir}" >&2
-      elif [[ -d "${ram_dir}" ]] && rmdir "${ram_dir}" 2>/dev/null; then
-        mv "${disk_dir}" "${ram_dir}"
-        echo "  [${t}] 已恢复原磁盘目录 ${ram_dir}" >&2
+        if mv "${disk_dir}" "${ram_dir}"; then
+          echo "  [${t}] 已恢复原磁盘目录 ${ram_dir}" >&2
+        else
+          echo "  [${t}] 错误：无法将 ${disk_dir} 还原到 ${ram_dir}！" >&2
+          rollback_failed=1
+        fi
+      elif [[ -d "${ram_dir}" ]]; then
+        if rmdir "${ram_dir}" 2>/dev/null && mv "${disk_dir}" "${ram_dir}"; then
+          echo "  [${t}] 已恢复原磁盘目录 ${ram_dir}" >&2
+        else
+          echo "  [${t}] 错误：无法清理空挂载点或还原 ${disk_dir} -> ${ram_dir}！" >&2
+          rollback_failed=1
+        fi
+      else
+        echo "  [${t}] 错误：${ram_dir} 状态异常，无法还原 ${disk_dir}！" >&2
+        rollback_failed=1
       fi
     fi
   done
 
   for mu in "${NEWLY_CREATED_MOUNT_UNITS[@]:-}"; do
     [[ -z "${mu}" ]] && continue
+    local mu_path="/etc/systemd/system/${mu}"
+    local mu_where=""
+    [[ -f "${mu_path}" ]] && mu_where="$(grep -E '^Where=' "${mu_path}" | head -n1 | cut -d= -f2 || true)"
+    if [[ -n "${mu_where}" && "$(findmnt -n -o TARGET --target "${mu_where}" 2>/dev/null || true)" == "${mu_where}" ]]; then
+      echo "  警告：${mu_where} 仍处于挂载状态，保留 ${mu} 以便人工恢复。" >&2
+      rollback_failed=1
+      continue
+    fi
     systemctl disable --now "${mu}" 2>/dev/null || true
-    rm -f "/etc/systemd/system/${mu}" 2>/dev/null || true
+    rm -f "${mu_path}" 2>/dev/null || true
   done
 
-  if [[ "${FRESH_INSTALL}" -eq 1 ]]; then
-    rm -f \
-      "/etc/systemd/system/${MAIN_SERVICE}" \
-      "/etc/systemd/system/${SYNC_SERVICE}" \
-      "/etc/systemd/system/${SYNC_TIMER}" \
-      "${CONFIG_FILE}" \
-      /usr/lib/systemd/system-sleep/agy-brain-tmpfs-sleep \
-      /usr/local/bin/agy-brain-tmpfs-sync 2>/dev/null || true
+  if [[ "${rollback_failed}" -eq 0 ]]; then
+    if [[ "${FRESH_INSTALL}" -eq 1 ]]; then
+      rm -f \
+        "/etc/systemd/system/${MAIN_SERVICE}" \
+        "/etc/systemd/system/${SYNC_SERVICE}" \
+        "/etc/systemd/system/${SYNC_TIMER}" \
+        "${CONFIG_FILE}" \
+        /usr/lib/systemd/system-sleep/agy-brain-tmpfs-sleep \
+        /usr/local/bin/agy-brain-tmpfs-sync 2>/dev/null || true
+    else
+      # Restore previous config and systemd units on failed expansion/update
+      if [[ -f "${ROLLBACK_ETC_BACKUP}/default/$(basename "${CONFIG_FILE}")" ]]; then
+        cp -a "${ROLLBACK_ETC_BACKUP}/default/$(basename "${CONFIG_FILE}")" "${CONFIG_FILE}"
+        echo "  已恢复原配置文件 ${CONFIG_FILE}" >&2
+      fi
+      if [[ -d "${ROLLBACK_ETC_BACKUP}/systemd" ]]; then
+        for bak in "${ROLLBACK_ETC_BACKUP}/systemd/"*; do
+          [[ -f "${bak}" ]] || continue
+          cp -a "${bak}" "/etc/systemd/system/$(basename "${bak}")"
+        done
+        echo "  已恢复原 systemd 单元配置" >&2
+      fi
+    fi
   else
-    # Restore previous config and systemd units on failed expansion/update
-    if [[ -f "${ROLLBACK_ETC_BACKUP}/default/$(basename "${CONFIG_FILE}")" ]]; then
-      cp -a "${ROLLBACK_ETC_BACKUP}/default/$(basename "${CONFIG_FILE}")" "${CONFIG_FILE}"
-      echo "  已恢复原配置文件 ${CONFIG_FILE}" >&2
-    fi
-    if [[ -d "${ROLLBACK_ETC_BACKUP}/systemd" ]]; then
-      for bak in "${ROLLBACK_ETC_BACKUP}/systemd/"*; do
-        [[ -f "${bak}" ]] || continue
-        cp -a "${bak}" "/etc/systemd/system/$(basename "${bak}")"
-      done
-      echo "  已恢复原 systemd 单元配置" >&2
-    fi
+    echo "  提示：因存在未卸载挂载点或未还原目录，已保留 ${CONFIG_FILE}、systemd 单元及 /usr/local/bin/agy-brain-tmpfs-sync 以便排查和恢复。" >&2
   fi
 
   cleanup_backup_tmp
   systemctl daemon-reload 2>/dev/null || true
-  echo "回滚完成，请根据上方报错信息排查后重试。" >&2
+  if [[ "${rollback_failed}" -eq 0 ]]; then
+    echo "回滚完成，请根据上方报错信息排查后重试。" >&2
+  else
+    echo "警告：回滚未完成！请先检查 findmnt 与目录状态，处理残留挂载后手动恢复或重新运行卸载。" >&2
+  fi
   exit "${rc}"
 }
 trap rollback_on_error ERR

@@ -159,8 +159,10 @@ is_paused_bind_mounted() {
 
 is_empty_dir() {
   local dir="$1"
+  local entry
   [[ -d "${dir}" ]] || return 1
-  [[ -z "$(find "${dir}" -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null)" ]]
+  entry="$(find "${dir}" -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null)" || return 1
+  [[ -z "${entry}" ]]
 }
 
 read_state() {

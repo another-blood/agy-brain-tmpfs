@@ -249,4 +249,21 @@ AGY_CONFIG_FILE="${TMP_ROOT}/no-config" AGY_TARGET_HOME="${CAP_HOME}" \
   "${INSTALL_BIN}" --validate-only --target desktop --size 300M >/dev/null
 pass "Capacity check accurately excludes */.system_generated/tasks"
 
-echo "=== ALL 15 ISOLATED TESTS PASSED ==="
+echo "=== 16. Unreadable RAM directory MUST NOT be misclassified as empty ==="
+UNREAD_HOME="${TMP_ROOT}/unread-home"
+UNREAD_BASE="${UNREAD_HOME}/.gemini/antigravity"
+mkdir -p "${UNREAD_BASE}/brain" "${UNREAD_BASE}/brain.disk"
+echo "saved" > "${UNREAD_BASE}/brain.disk/file.txt"
+echo "recent work" > "${UNREAD_BASE}/brain/file.txt"
+chmod 0000 "${UNREAD_BASE}/brain"
+if AGY_TARGET_USER="$(id -un)" AGY_TARGET_HOME="${UNREAD_HOME}" AGY_TARGETS="desktop" \
+   AGY_CONFIG_FILE="${TMP_ROOT}/no-config" AGY_TEST_FSTYPE_OVERRIDE="tmpfs" \
+   "${SYNC_BIN}" load >/dev/null 2>&1; then
+  chmod 0700 "${UNREAD_BASE}/brain"
+  fail "load MUST fail when RAM dir is unreadable (find returns non-zero)"
+fi
+chmod 0700 "${UNREAD_BASE}/brain"
+[[ "$(cat "${UNREAD_BASE}/brain/file.txt")" == "recent work" ]] || fail "unreadable RAM dir content was overwritten!"
+pass "Unreadable RAM dir is not misclassified as empty and preserves data"
+
+echo "=== ALL 16 ISOLATED TESTS PASSED ==="
