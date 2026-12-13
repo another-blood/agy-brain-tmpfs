@@ -1,0 +1,5 @@
+# Local review docs & temporary artifacts
+*.pdf
+*.tmp
+*.bak
+.DS_Store

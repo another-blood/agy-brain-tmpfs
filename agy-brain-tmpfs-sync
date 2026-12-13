@@ -1,0 +1,564 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+CONFIG_FILE="${AGY_CONFIG_FILE:-/etc/default/agy-brain-tmpfs}"
+MAIN_SERVICE="agy-brain-tmpfs.service"
+SYNC_SERVICE="agy-brain-tmpfs-sync.service"
+SYNC_TIMER="agy-brain-tmpfs-sync.timer"
+
+# Defaults (normally populated by /etc/default/agy-brain-tmpfs created by install.sh)
+TARGET_USER="${AGY_TARGET_USER:-${SUDO_USER:-$(id -un)}}"
+TARGET_HOME="${AGY_TARGET_HOME:-}"
+TARGETS="${AGY_TARGETS:-desktop}"
+SYNC_DELETE="${SYNC_DELETE:-0}"
+
+if [[ -r "${CONFIG_FILE}" ]]; then
+  # shellcheck disable=SC1090
+  source "${CONFIG_FILE}"
+fi
+
+# Allow explicit environment overrides (useful for isolated testing or one-off calls).
+[[ -n "${AGY_TARGET_USER:-}" ]] && TARGET_USER="${AGY_TARGET_USER}"
+[[ -n "${AGY_TARGET_HOME:-}" ]] && TARGET_HOME="${AGY_TARGET_HOME}"
+[[ -n "${AGY_TARGETS:-}" ]] && TARGETS="${AGY_TARGETS}"
+[[ -n "${AGY_SYNC_DELETE:-}" ]] && SYNC_DELETE="${AGY_SYNC_DELETE}"
+
+if [[ -z "${TARGET_HOME}" ]]; then
+  TARGET_HOME="$(getent passwd "${TARGET_USER}" 2>/dev/null | cut -d: -f6 || true)"
+  [[ -n "${TARGET_HOME}" ]] || TARGET_HOME="/home/${TARGET_USER}"
+fi
+
+# Test-only override hook (never active unless explicitly requested by test suite).
+TEST_FSTYPE_OVERRIDE="${AGY_TEST_FSTYPE_OVERRIDE:-}"
+
+# Populated by resolve_target()
+CUR_TARGET=""
+BASE_DIR=""
+RAM_DIR=""
+DISK_DIR=""
+SENTINEL=""
+LOCK_FILE=""
+STATE_FILE=""
+MOUNT_UNIT=""
+MOUNT_UNIT_PATH=""
+
+log() {
+  echo "[agy-brain-tmpfs $(date '+%F %T')] $*"
+}
+
+require_root() {
+  if [[ "$(id -u)" -ne 0 ]]; then
+    echo "[agy-brain-tmpfs] ERROR: This command requires root (use sudo)." >&2
+    exit 1
+  fi
+}
+
+drop_to_user_if_needed() {
+  if [[ -n "${TEST_FSTYPE_OVERRIDE}" ]]; then
+    return 0
+  fi
+  if [[ "$(id -un)" != "${TARGET_USER}" ]]; then
+    if [[ "$(id -u)" -eq 0 ]]; then
+      exec runuser -u "${TARGET_USER}" -- env \
+        AGY_CONFIG_FILE="${CONFIG_FILE}" \
+        AGY_SYNC_DELETE="${SYNC_DELETE}" \
+        "$0" "$@"
+    else
+      echo "[agy-brain-tmpfs] ERROR: Please run as ${TARGET_USER} or root." >&2
+      exit 1
+    fi
+  fi
+}
+
+is_app_running() {
+  pgrep -f '/antigravity/antigravity([[:space:]]|$)' >/dev/null 2>&1 \
+    || pgrep -f 'language_server.*--override_ide_name[[:space:]]+antigravity' >/dev/null 2>&1 \
+    || pgrep -f '/resources/bin/language_server' >/dev/null 2>&1 \
+    || pgrep -x 'antigravity' >/dev/null 2>&1 \
+    || pgrep -x 'agy' >/dev/null 2>&1
+}
+
+require_app_stopped() {
+  if is_app_running; then
+    echo "[agy-brain-tmpfs] ERROR: Antigravity or agy CLI is still running. Please quit completely first." >&2
+    exit 1
+  fi
+}
+
+resolve_target() {
+  local target="$1"
+  CUR_TARGET="${target}"
+  case "${target}" in
+    desktop)
+      BASE_DIR="${AGY_DESKTOP_BASE_DIR:-${TARGET_HOME}/.gemini/antigravity}"
+      ;;
+    cli)
+      BASE_DIR="${AGY_CLI_BASE_DIR:-${TARGET_HOME}/.gemini/antigravity-cli}"
+      ;;
+    *)
+      echo "[agy-brain-tmpfs] ERROR: Unknown target '${target}' (expected 'desktop' or 'cli')." >&2
+      exit 2
+      ;;
+  esac
+  RAM_DIR="${BASE_DIR}/brain"
+  DISK_DIR="${BASE_DIR}/brain.disk"
+  SENTINEL="${RAM_DIR}/.agy_tmpfs_loaded"
+  LOCK_FILE="${BASE_DIR}/.brain-sync.lock"
+  STATE_FILE="${BASE_DIR}/.brain-sync.state"
+  MOUNT_UNIT="$(systemd-escape -p --suffix=mount "${RAM_DIR}")"
+  MOUNT_UNIT_PATH="/etc/systemd/system/${MOUNT_UNIT}"
+}
+
+is_tmpfs_mounted() {
+  if [[ -n "${TEST_FSTYPE_OVERRIDE}" ]]; then
+    [[ "${TEST_FSTYPE_OVERRIDE}" == "tmpfs" ]]
+    return
+  fi
+  [[ "$(findmnt -n -o FSTYPE --target "${RAM_DIR}" 2>/dev/null || true)" == "tmpfs" ]] \
+    && [[ "$(findmnt -n -o TARGET --target "${RAM_DIR}" 2>/dev/null || true)" == "${RAM_DIR}" ]]
+}
+
+is_paused_bind_mounted() {
+  if [[ ! -d "${RAM_DIR}" || ! -d "${DISK_DIR}" ]]; then
+    return 1
+  fi
+  if is_tmpfs_mounted; then
+    return 1
+  fi
+  local ram_id disk_id
+  ram_id="$(stat -c '%d:%i' "${RAM_DIR}" 2>/dev/null || true)"
+  disk_id="$(stat -c '%d:%i' "${DISK_DIR}" 2>/dev/null || true)"
+  [[ -n "${ram_id}" && "${ram_id}" == "${disk_id}" ]]
+}
+
+read_state() {
+  LAST_LOAD_TIME=""
+  LAST_SYNC_OK_TIME=""
+  LAST_SYNC_ATTEMPT_TIME=""
+  LAST_SYNC_RC=""
+  LAST_ERROR=""
+  CONSECUTIVE_FAILURES=0
+  if [[ -r "${STATE_FILE}" ]]; then
+    # shellcheck disable=SC1090
+    source "${STATE_FILE}" 2>/dev/null || true
+  fi
+}
+
+write_state() {
+  local tmp="${STATE_FILE}.tmp.$$"
+  {
+    printf 'LAST_LOAD_TIME=%q\n' "${LAST_LOAD_TIME}"
+    printf 'LAST_SYNC_OK_TIME=%q\n' "${LAST_SYNC_OK_TIME}"
+    printf 'LAST_SYNC_ATTEMPT_TIME=%q\n' "${LAST_SYNC_ATTEMPT_TIME}"
+    printf 'LAST_SYNC_RC=%q\n' "${LAST_SYNC_RC}"
+    printf 'LAST_ERROR=%q\n' "${LAST_ERROR}"
+    printf 'CONSECUTIVE_FAILURES=%q\n' "${CONSECUTIVE_FAILURES}"
+  } > "${tmp}"
+  mv -f "${tmp}" "${STATE_FILE}"
+}
+
+load_one_target() {
+  resolve_target "$1"
+  mkdir -p "${BASE_DIR}"
+  exec 9>"${LOCK_FILE}"
+  flock -w 60 9
+
+  read_state
+  local now
+  now="$(date -Is)"
+
+  if [[ ! -d "${DISK_DIR}" ]]; then
+    LAST_ERROR="load failed: missing disk dir ${DISK_DIR}"
+    write_state
+    log "[${CUR_TARGET}] ERROR: Disk backing directory not found: ${DISK_DIR}" >&2
+    return 1
+  fi
+  if ! is_tmpfs_mounted; then
+    LAST_ERROR="load failed: ${RAM_DIR} is not mounted as tmpfs"
+    write_state
+    log "[${CUR_TARGET}] ERROR: ${RAM_DIR} is not mounted as tmpfs. Refusing to load." >&2
+    return 1
+  fi
+  if [[ -f "${SENTINEL}" ]]; then
+    log "[${CUR_TARGET}] Already loaded (${SENTINEL} exists); skipping."
+    return 0
+  fi
+
+  log "[${CUR_TARGET}] Loading ${DISK_DIR} -> ${RAM_DIR} (strict rc=0, --modify-window=-1, excluding **/.system_generated/tasks/)..."
+  local rc=0
+  rsync -a --modify-window=-1 \
+    --exclude='**/.system_generated/tasks/' \
+    --exclude='/.agy_tmpfs_loaded' \
+    "${DISK_DIR}/" "${RAM_DIR}/" || rc=$?
+
+  # CRITICAL: load MUST exit with code 0 (never tolerate code 24 or partial transfer).
+  if [[ "${rc}" -ne 0 ]]; then
+    rm -f "${SENTINEL}"
+    LAST_ERROR="load failed at ${now} with rsync rc=${rc}; reverse sync blocked"
+    write_state
+    log "[${CUR_TARGET}] ERROR: Load failed with rsync exit code ${rc}! Sentinel NOT created; ${DISK_DIR} preserved and reverse sync blocked." >&2
+    log "[${CUR_TARGET}] Recovery: check disk/RAM space and retry 'agy-brain-tmpfs-sync load', or restore from ${DISK_DIR}." >&2
+    return "${rc}"
+  fi
+
+  printf '%s\n' "${now}" > "${SENTINEL}"
+  LAST_LOAD_TIME="${now}"
+  LAST_ERROR=""
+  write_state
+  log "[${CUR_TARGET}] Load complete."
+}
+
+sync_one_target() {
+  local target="$1"
+  local strict="${2:-0}"
+  resolve_target "${target}"
+  mkdir -p "${BASE_DIR}"
+  exec 9>"${LOCK_FILE}"
+  flock -w 60 9
+
+  read_state
+  local now
+  now="$(date -Is)"
+  LAST_SYNC_ATTEMPT_TIME="${now}"
+
+  if [[ ! -d "${DISK_DIR}" ]]; then
+    LAST_SYNC_RC=1
+    LAST_ERROR="sync failed at ${now}: missing disk dir ${DISK_DIR}"
+    CONSECUTIVE_FAILURES=$((CONSECUTIVE_FAILURES + 1))
+    write_state
+    log "[${CUR_TARGET}] ERROR: Disk backing directory not found: ${DISK_DIR}" >&2
+    return 1
+  fi
+  if ! is_tmpfs_mounted; then
+    LAST_SYNC_RC=1
+    LAST_ERROR="sync failed at ${now}: ${RAM_DIR} is not mounted as tmpfs"
+    CONSECUTIVE_FAILURES=$((CONSECUTIVE_FAILURES + 1))
+    write_state
+    log "[${CUR_TARGET}] ERROR: ${RAM_DIR} is not mounted as tmpfs. Refusing to sync." >&2
+    return 1
+  fi
+  if [[ ! -f "${SENTINEL}" ]]; then
+    LAST_SYNC_RC=1
+    LAST_ERROR="sync blocked at ${now}: sentinel missing (load incomplete)"
+    CONSECUTIVE_FAILURES=$((CONSECUTIVE_FAILURES + 1))
+    write_state
+    log "[${CUR_TARGET}] ERROR: Sentinel ${SENTINEL} missing (tmpfs not completely loaded). Refusing to overwrite ${DISK_DIR}!" >&2
+    return 1
+  fi
+
+  local -a rsync_opts=(
+    -a
+    --modify-window=-1
+    --exclude='**/.system_generated/tasks/'
+    --exclude='/.agy_tmpfs_loaded'
+  )
+  if [[ "${SYNC_DELETE}" == "1" ]]; then
+    rsync_opts+=(--delete)
+  fi
+
+  log "[${CUR_TARGET}] Syncing ${RAM_DIR} -> ${DISK_DIR} (strict=${strict}, delete=${SYNC_DELETE}, --modify-window=-1)..."
+  local rc=0
+  rsync "${rsync_opts[@]}" "${RAM_DIR}/" "${DISK_DIR}/" || rc=$?
+
+  if [[ "${rc}" -eq 0 ]]; then
+    LAST_SYNC_OK_TIME="${now}"
+    LAST_SYNC_RC=0
+    LAST_ERROR=""
+    CONSECUTIVE_FAILURES=0
+    write_state
+    log "[${CUR_TARGET}] Sync complete."
+    return 0
+  fi
+
+  # During live periodic sync (non-strict), exit code 24 (vanished temp files) is acceptable.
+  if [[ "${strict}" -eq 0 && "${rc}" -eq 24 ]]; then
+    LAST_SYNC_OK_TIME="${now}"
+    LAST_SYNC_RC=24
+    LAST_ERROR="live sync note at ${now}: rsync rc=24 (vanished temporary files)"
+    CONSECUTIVE_FAILURES=0
+    write_state
+    log "[${CUR_TARGET}] Note: rsync reported vanished temporary files during live sync (code 24); recorded as ok."
+    return 0
+  fi
+
+  LAST_SYNC_RC="${rc}"
+  LAST_ERROR="sync failed at ${now} with rsync rc=${rc} (strict=${strict})"
+  CONSECUTIVE_FAILURES=$((CONSECUTIVE_FAILURES + 1))
+  write_state
+  log "[${CUR_TARGET}] ERROR: Sync failed with rsync exit code ${rc}!" >&2
+  return "${rc}"
+}
+
+cmd_load_all() {
+  local t failed=0
+  for t in ${TARGETS}; do
+    ( load_one_target "${t}" ) || failed=1
+  done
+  return "${failed}"
+}
+
+cmd_sync_all() {
+  local strict="${1:-0}"
+  local t failed=0
+  for t in ${TARGETS}; do
+    ( sync_one_target "${t}" "${strict}" ) || failed=1
+  done
+  return "${failed}"
+}
+
+cmd_pause() {
+  require_root
+  require_app_stopped
+
+  local t all_paused=1
+  for t in ${TARGETS}; do
+    resolve_target "${t}"
+    if ! is_paused_bind_mounted; then
+      all_paused=0
+      break
+    fi
+  done
+  if [[ "${all_paused}" -eq 1 ]]; then
+    log "All targets (${TARGETS}) are already paused (bind-mounted to SSD)."
+    return 0
+  fi
+
+  for t in ${TARGETS}; do
+    resolve_target "${t}"
+    if ! is_tmpfs_mounted; then
+      log "[${t}] ERROR: ${RAM_DIR} is not mounted as tmpfs; cannot pause." >&2
+      exit 1
+    fi
+    if [[ ! -f "${SENTINEL}" ]]; then
+      log "[${t}] ERROR: Sentinel ${SENTINEL} missing; refusing to pause and discard unverified tmpfs." >&2
+      exit 1
+    fi
+    if [[ ! -d "${DISK_DIR}" ]]; then
+      log "[${t}] ERROR: Disk backing directory ${DISK_DIR} missing; cannot pause." >&2
+      exit 1
+    fi
+  done
+
+  log "1/5 Pausing timer and waiting for any in-flight sync..."
+  systemctl stop "${SYNC_TIMER}" || true
+  while systemctl is-active --quiet "${SYNC_SERVICE}"; do
+    sleep 0.5
+  done
+
+  log "2/5 Running strict final sync for targets (${TARGETS})..."
+  if ! "$0" sync-strict; then
+    log "ERROR: Final sync failed! Aborting pause, keeping tmpfs active and restoring timer." >&2
+    systemctl start "${SYNC_TIMER}" || true
+    exit 1
+  fi
+
+  log "3/5 Stopping main service and unmounting tmpfs..."
+  systemctl stop "${MAIN_SERVICE}"
+  for t in ${TARGETS}; do
+    resolve_target "${t}"
+    systemctl stop "${MOUNT_UNIT}"
+    if is_tmpfs_mounted || [[ "$(findmnt -n -o TARGET --target "${RAM_DIR}" 2>/dev/null || true)" == "${RAM_DIR}" ]]; then
+      log "[${t}] ERROR: ${RAM_DIR} is still mounted after stop; aborting pause." >&2
+      exit 1
+    fi
+  done
+
+  log "4/5 Bind-mounting brain.disk -> brain (temporary for this boot)..."
+  for t in ${TARGETS}; do
+    resolve_target "${t}"
+    mount --bind "${DISK_DIR}" "${RAM_DIR}"
+  done
+
+  log "5/5 Verifying all targets resolve to their SSD directories..."
+  for t in ${TARGETS}; do
+    resolve_target "${t}"
+    if ! is_paused_bind_mounted; then
+      log "[${t}] ERROR: Bind mount verification failed for ${RAM_DIR}!" >&2
+      exit 1
+    fi
+  done
+
+  log "Paused successfully! Targets (${TARGETS}) now point directly to brain.disk on SSD."
+  log "Note: Pause is temporary for this boot; next reboot automatically restores tmpfs (keeping SSD edits)."
+}
+
+cmd_resume() {
+  require_root
+  require_app_stopped
+
+  local t all_active=1
+  for t in ${TARGETS}; do
+    resolve_target "${t}"
+    if ! (is_tmpfs_mounted && [[ -f "${SENTINEL}" ]]); then
+      all_active=0
+      break
+    fi
+  done
+  if [[ "${all_active}" -eq 1 ]]; then
+    log "All targets (${TARGETS}) are already active on tmpfs."
+    systemctl start "${SYNC_TIMER}" || true
+    return 0
+  fi
+
+  for t in ${TARGETS}; do
+    resolve_target "${t}"
+    if ! is_paused_bind_mounted; then
+      log "[${t}] ERROR: ${RAM_DIR} is not in paused bind-mount state; refusing to resume." >&2
+      exit 1
+    fi
+  done
+
+  log "1/4 Unmounting temporary SSD bind mounts..."
+  for t in ${TARGETS}; do
+    resolve_target "${t}"
+    umount "${RAM_DIR}"
+    if [[ "$(findmnt -n -o TARGET --target "${RAM_DIR}" 2>/dev/null || true)" == "${RAM_DIR}" ]]; then
+      log "[${t}] ERROR: ${RAM_DIR} is still mounted; aborting resume." >&2
+      exit 1
+    fi
+  done
+
+  log "2/4 Mounting tmpfs and loading latest brain.disk..."
+  for t in ${TARGETS}; do
+    resolve_target "${t}"
+    systemctl start "${MOUNT_UNIT}"
+  done
+  systemctl start "${MAIN_SERVICE}"
+
+  log "3/4 Verifying tmpfs mounts and sentinels..."
+  for t in ${TARGETS}; do
+    resolve_target "${t}"
+    if ! is_tmpfs_mounted || [[ ! -f "${SENTINEL}" ]]; then
+      log "[${t}] ERROR: Resume verification failed (tmpfs or sentinel missing); timer NOT started." >&2
+      exit 1
+    fi
+  done
+
+  log "4/4 Restarting periodic sync timer..."
+  systemctl start "${SYNC_TIMER}"
+  log "Resumed successfully! Targets (${TARGETS}) are back on tmpfs."
+}
+
+cmd_resize() {
+  require_root
+  local new_size="${1:-}"
+  local target="${2:-}"
+
+  if [[ ! "${new_size}" =~ ^[0-9]+[GMK]?$ ]]; then
+    echo "Usage: sudo $0 resize <SIZE> [desktop|cli]  (e.g., 8G, 16G)" >&2
+    exit 2
+  fi
+
+  if [[ -z "${target}" ]]; then
+    # Default to the first configured target (usually desktop).
+    target="${TARGETS%% *}"
+  fi
+  resolve_target "${target}"
+
+  if ! is_tmpfs_mounted; then
+    log "[${CUR_TARGET}] ERROR: ${RAM_DIR} is not mounted as tmpfs; cannot resize." >&2
+    exit 1
+  fi
+
+  log "[${CUR_TARGET}] Resizing live tmpfs at ${RAM_DIR} to ${new_size} (no restart required)..."
+  mount -o "remount,size=${new_size}" "${RAM_DIR}"
+
+  if [[ -f "${MOUNT_UNIT_PATH}" ]]; then
+    sed -i -E "s/(Options=.*size=)[^,]+/\1${new_size}/" "${MOUNT_UNIT_PATH}"
+    systemctl daemon-reload
+    log "[${CUR_TARGET}] Persisted size=${new_size} in ${MOUNT_UNIT_PATH}."
+  else
+    log "[${CUR_TARGET}] Note: ${MOUNT_UNIT_PATH} not found; only live mount was resized."
+  fi
+
+  df -h "${RAM_DIR}"
+}
+
+cmd_status() {
+  echo "=== Antigravity brain tmpfs status (user: ${TARGET_USER}, targets: ${TARGETS}) ==="
+  echo "Delete:    SYNC_DELETE=${SYNC_DELETE} (0=disabled/safe, 1=propagate deletes)"
+  if is_app_running; then
+    echo "App state: Antigravity / agy is RUNNING"
+  else
+    echo "App state: Antigravity / agy is NOT running"
+  fi
+
+  local t
+  for t in ${TARGETS}; do
+    resolve_target "${t}"
+    read_state
+    echo
+    echo "--- target: ${t} (${RAM_DIR}) ---"
+    if is_tmpfs_mounted; then
+      echo "Mode:      ACTIVE (tmpfs in RAM)"
+      df -h "${RAM_DIR}"
+    elif is_paused_bind_mounted; then
+      echo "Mode:      PAUSED (temporarily bind-mounted to ${DISK_DIR} on SSD)"
+    else
+      echo "Mode:      INACTIVE (not mounted as tmpfs)"
+    fi
+
+    if [[ -f "${SENTINEL}" ]]; then
+      echo "Sentinel:  OK (loaded at $(cat "${SENTINEL}"))"
+    else
+      echo "Sentinel:  MISSING"
+    fi
+
+    echo "Last load: ${LAST_LOAD_TIME:-never}"
+    echo "Last sync: ${LAST_SYNC_OK_TIME:-never} (last attempt: ${LAST_SYNC_ATTEMPT_TIME:-never}, rc=${LAST_SYNC_RC:-n/a}, consecutive failures=${CONSECUTIVE_FAILURES:-0})"
+    if [[ -n "${LAST_ERROR}" ]]; then
+      echo "Last note: ${LAST_ERROR}"
+    fi
+
+    if [[ -d "${DISK_DIR}" ]]; then
+      echo "Disk dir:  $(du -sh "${DISK_DIR}" 2>/dev/null | awk '{print $1}') (${DISK_DIR})"
+    else
+      echo "Disk dir:  MISSING (${DISK_DIR})"
+    fi
+
+    echo "Mount unit (${MOUNT_UNIT}): $(systemctl is-active "${MOUNT_UNIT}" 2>/dev/null || true)"
+  done
+
+  echo
+  echo "--- systemd services ---"
+  echo "main service (${MAIN_SERVICE}): $(systemctl is-active "${MAIN_SERVICE}" 2>/dev/null || true)"
+  echo "sync timer   (${SYNC_TIMER}):   $(systemctl is-active "${SYNC_TIMER}" 2>/dev/null || true)"
+}
+
+main() {
+  local action="${1:-status}"
+  shift || true
+  case "${action}" in
+    load)
+      drop_to_user_if_needed load "$@"
+      cmd_load_all
+      ;;
+    sync)
+      drop_to_user_if_needed sync "$@"
+      cmd_sync_all 0
+      ;;
+    sync-strict)
+      drop_to_user_if_needed sync-strict "$@"
+      cmd_sync_all 1
+      ;;
+    pause)
+      cmd_pause
+      ;;
+    resume)
+      cmd_resume
+      ;;
+    resize)
+      cmd_resize "$@"
+      ;;
+    status)
+      drop_to_user_if_needed status "$@"
+      cmd_status
+      ;;
+    *)
+      echo "Usage: $0 {load|sync|sync-strict|pause|resume|resize <SIZE> [desktop|cli]|status}" >&2
+      exit 2
+      ;;
+  esac
+}
+
+main "$@"

@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Sync Antigravity brain tmpfs to SSD before laptop suspends/hibernates.
+case "${1:-}" in
+  pre)
+    if [[ -x /usr/local/bin/agy-brain-tmpfs-sync ]] \
+      && systemctl is-active --quiet agy-brain-tmpfs.service; then
+      /usr/local/bin/agy-brain-tmpfs-sync sync || true
+    fi
+    ;;
+esac
